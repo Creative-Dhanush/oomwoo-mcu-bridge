@@ -19,7 +19,13 @@ sequence unattended.
 """
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, EmitEvent, ExecuteProcess, RegisterEventHandler
+from launch.actions import (
+    DeclareLaunchArgument,
+    EmitEvent,
+    ExecuteProcess,
+    RegisterEventHandler,
+    TimerAction,
+)
 from launch.event_handlers import OnProcessStart
 from launch.events import matches_action
 from launch.substitutions import LaunchConfiguration
@@ -62,15 +68,29 @@ def generate_launch_description() -> LaunchDescription:
     # Configure only once the simulator is up, so the pty symlink exists before
     # on_configure() tries to open it. Without this ordering the bridge's
     # configure transition legitimately fails on a missing device.
+    #
+    # The TimerAction is load-bearing, not padding. A ChangeState event is
+    # delivered to whichever matching lifecycle node exists *at that moment*; it
+    # is not queued for one that has not finished starting. The simulator is a
+    # plain process and comes up in milliseconds, while the bridge is a Python
+    # node that has to import rclpy and register its services, so emitting on
+    # the simulator's start alone is a race — it wins often enough to look fine
+    # and lose often enough to leave the node sitting in `unconfigured`. Two
+    # seconds is far more than the observed gap and costs nothing in a demo.
     configure_after_sim = RegisterEventHandler(
         OnProcessStart(
             target_action=simulator,
             on_start=[
-                EmitEvent(
-                    event=ChangeState(
-                        lifecycle_node_matcher=matches_action(bridge),
-                        transition_id=Transition.TRANSITION_CONFIGURE,
-                    )
+                TimerAction(
+                    period=2.0,
+                    actions=[
+                        EmitEvent(
+                            event=ChangeState(
+                                lifecycle_node_matcher=matches_action(bridge),
+                                transition_id=Transition.TRANSITION_CONFIGURE,
+                            )
+                        )
+                    ],
                 )
             ],
         )
