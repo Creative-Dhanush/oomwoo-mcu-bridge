@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    # Jazzy's own container, so the ROS 2 version under test is the one the
+    # project targets rather than whatever a pip install resolves to.
+    container: ros:jazzy-ros-base
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: bridge
+
+      # The integration test needs a peer to talk to, and the only faithful one
+      # is the firmware's own simulator -- so CI builds it from the firmware
+      # repo rather than mocking the MCU. If this step breaks, the bridge and
+      # the firmware have diverged, which is exactly what should fail loudly.
+      - name: Check out the firmware (for ow_sim_mcu)
+        uses: actions/checkout@v4
+        with:
+          repository: Creative-Dhanush/oomwoo-io-firmware
+          path: firmware
+
+      - name: Install build tooling
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends g++ python3-pip
+          rm -rf /var/lib/apt/lists/*
+
+      - name: Build ow_sim_mcu
+        working-directory: firmware
+        # Compiled directly rather than through PlatformIO: this job only needs
+        # the one host binary, and pulling the whole PlatformIO toolchain into a
+        # ROS container to get it is a lot of download for no extra coverage.
+        # The firmware repo's own CI is what tests it under pio.
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Wconversion -Wsign-conversion \
+              -fno-exceptions -fno-rtti -O1 -g -Isrc \
+              sim/ow_sim_mcu_main.cpp src/ow_frame.cpp src/ow_stream_decoder.cpp \
+              src/ow_safety_core.cpp src/ow_telemetry.cpp src/ow_link.cpp \
+              -lutil -o /tmp/ow_sim_mcu
+          /tmp/ow_sim_mcu --help > /dev/null
+
+      - name: Build the bridge
+        shell: bash
+        working-directory: bridge
+        run: |
+          source /opt/ros/jazzy/setup.bash
+          colcon build --packages-select oomwoo_mcu_bridge
+
+      - name: Lint and unit-test
+        shell: bash
+        working-directory: bridge
+        run: |
+          source /opt/ros/jazzy/setup.bash
+          source install/setup.bash
+          colcon test --packages-select oomwoo_mcu_bridge --event-handlers console_direct+
+          colcon test-result --verbose
+
+      - name: End-to-end test against the simulated MCU
+        shell: bash
+        working-directory: bridge
+        run: |
+          source /opt/ros/jazzy/setup.bash
+          source install/setup.bash
+          python3 src/oomwoo_mcu_bridge/test/integration_test.py --sim-binary /tmp/ow_sim_mcu
